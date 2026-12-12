@@ -4,20 +4,24 @@
 // SPDX-FileCopyrightText: 2024 Jeanmarcos Juarez
 // SPDX-License-Identifier: MIT
 import { Command } from "commander";
-import { execSync, spawn } from "child_process";
+import { spawnSync } from "child_process";
 import os from "os";
 import readlineSync from "readline-sync";
 import fs from "fs";
 import path from "path";
 import chalk from "chalk";
-import configResolver from "../core/configResolver.ts";
+import configResolver, {
+    ConfigResolverError,
+    type ThemeDefinition,
+} from "../core/configResolver.ts";
 import preCompileMagentoFiles from "../core/preCompileMagentoFiles.ts";
+import { getThemeTsconfigPath } from "../core/preCompileFiles.ts";
 import { writeCmsBaseline } from "../core/cmsBaseline.ts";
 import runWithConcurrency from "../utils/runWithConcurrency.ts";
 import { resolveConcurrency } from "../utils/buildConcurrency.ts";
 import { selectThemeForDevServer } from "./selectTheme.ts";
 import { missingEnvFor } from "./envRequirements.ts";
-import { COMMAND_NOT_FOUND, missingCommand, withLocalBin } from "./spawnTool.ts";
+import { COMMAND_NOT_FOUND, missingCommand, spawnTool, withLocalBin } from "./spawnTool.ts";
 import dotenv from "dotenv";
 dotenv.config();
 
@@ -31,7 +35,21 @@ program
 program.parse(process.argv);
 
 const options = program.opts();
-const themesConfig = configResolver.getMagentoConfig().themes;
+
+function exitOnConfigError(error: unknown): never {
+    if (error instanceof ConfigResolverError) {
+        console.error(error.format());
+        process.exit(1);
+    }
+    throw error;
+}
+
+let themesConfig: Record<string, ThemeDefinition>;
+try {
+    themesConfig = configResolver.getMagentoConfig().themes;
+} catch (error) {
+    exitOnConfigError(error);
+}
 
 let theme: string;
 if (options.devServer) {
@@ -55,12 +73,26 @@ if (options.devServer) {
     theme = options.theme || "all";
 }
 
-const executeCommand = (command) => {
-    try {
-        execSync(command, { stdio: "inherit" });
-    } catch (error) {
-        console.error(chalk.red(`Command failed: ${command}`), error);
+const executeCommand = (command: string, args: string[] = []) => {
+    const result = spawnSync(command, args, {
+        stdio: "inherit",
+        env: withLocalBin(process.env, process.cwd()),
+        shell: false,
+    });
+    if (result.error) {
+        const err = result.error as NodeJS.ErrnoException;
+        const label = [command, ...args].join(" ");
+        console.error(
+            chalk.red(
+                err.code === "ENOENT"
+                    ? missingCommand(label)
+                    : `Command failed: ${label} (${err.message})`,
+            ),
+        );
         process.exit(1);
+    }
+    if (result.status !== 0) {
+        process.exit(result.status ?? 1);
     }
 };
 
@@ -120,40 +152,29 @@ function validateEnv(devServer: boolean) {
  * @param {string} themeName
  * @returns {Promise<{ themeName: string, code: number }>}
  */
-const spawnBuild = (themeName) =>
-    new Promise<{ themeName: string; code: number }>((resolve) => {
-        const command = "vite build";
-        const child = spawn(command, {
-            shell: true,
-            env: { ...withLocalBin(process.env, process.cwd()), CURRENT_THEME: themeName },
-        });
-        const chunks = [];
-        child.stdout.on("data", (data) => chunks.push(data));
-        child.stderr.on("data", (data) => chunks.push(data));
-        const finish = (code) => {
-            console.log(chalk.cyan(`\n=== ${themeName} ===`));
-            process.stdout.write(Buffer.concat(chunks).toString());
-            if (code === 0) {
-                console.log(chalk.green(`✓ ${themeName} built`));
-            } else {
-                console.error(
-                    chalk.red(
-                        code === COMMAND_NOT_FOUND
-                            ? `✗ ${themeName}: ${missingCommand(command)}`
-                            : `✗ ${themeName} failed (exit ${code})`,
-                    ),
-                );
-            }
-            resolve({ themeName, code });
-        };
-        child.on("close", finish);
-        child.on("error", (error) => {
-            chunks.push(Buffer.from(String(error?.stack ?? error)));
-            finish(1);
-        });
+const spawnBuild = async (themeName: string): Promise<{ themeName: string; code: number }> => {
+    const args = ["build"];
+    const { code, output } = await spawnTool("vite", args, {
+        env: { ...process.env, CURRENT_THEME: themeName },
+        cwd: process.cwd(),
     });
+    console.log(chalk.cyan(`\n=== ${themeName} ===`));
+    process.stdout.write(output);
+    if (code === 0) {
+        console.log(chalk.green(`✓ ${themeName} built`));
+    } else {
+        console.error(
+            chalk.red(
+                code === COMMAND_NOT_FOUND
+                    ? `✗ ${themeName}: ${missingCommand(`vite ${args.join(" ")}`)}`
+                    : `✗ ${themeName} failed (exit ${code})`,
+            ),
+        );
+    }
+    return { themeName, code };
+};
 
-const buildThemes = async (themeNames) => {
+const buildThemes = async (themeNames: string[]) => {
     const limit = resolveConcurrency(
         process.env.MAGE_OBSIDIAN_BUILD_CONCURRENCY,
         themeNames.length,
@@ -197,42 +218,30 @@ const buildThemes = async (themeNames) => {
  * @param {string} themeName
  * @returns {Promise<{ themeName: string, code: number }>}
  */
-const spawnTypecheck = (themeName) =>
-    new Promise<{ themeName: string; code: number }>((resolve) => {
-        const themeDefinition = configResolver.getThemeDefinition(themeName);
-        const tsconfigPath = path.join(themeDefinition.src, "tsconfig.typecheck.json");
-        const command = `vue-tsc --noEmit -p "${tsconfigPath}"`;
-        const child = spawn(command, {
-            shell: true,
-            env: { ...withLocalBin(process.env, process.cwd()), CURRENT_THEME: themeName },
-        });
-        const chunks = [];
-        child.stdout.on("data", (data) => chunks.push(data));
-        child.stderr.on("data", (data) => chunks.push(data));
-        const finish = (code) => {
-            console.log(chalk.cyan(`\n=== ${themeName} (typecheck) ===`));
-            process.stdout.write(Buffer.concat(chunks).toString());
-            if (code === 0) {
-                console.log(chalk.green(`✓ ${themeName} type-checks`));
-            } else {
-                console.error(
-                    chalk.red(
-                        code === COMMAND_NOT_FOUND
-                            ? `✗ ${themeName}: ${missingCommand(command)}`
-                            : `✗ ${themeName} has type errors (exit ${code})`,
-                    ),
-                );
-            }
-            resolve({ themeName, code });
-        };
-        child.on("close", finish);
-        child.on("error", (error) => {
-            chunks.push(Buffer.from(String(error?.stack ?? error)));
-            finish(1);
-        });
+const spawnTypecheck = async (themeName: string): Promise<{ themeName: string; code: number }> => {
+    const tsconfigPath = getThemeTsconfigPath(themeName);
+    const args = ["--noEmit", "-p", tsconfigPath];
+    const { code, output } = await spawnTool("vue-tsc", args, {
+        env: { ...process.env, CURRENT_THEME: themeName },
+        cwd: process.cwd(),
     });
+    console.log(chalk.cyan(`\n=== ${themeName} (typecheck) ===`));
+    process.stdout.write(output);
+    if (code === 0) {
+        console.log(chalk.green(`✓ ${themeName} type-checks`));
+    } else {
+        console.error(
+            chalk.red(
+                code === COMMAND_NOT_FOUND
+                    ? `✗ ${themeName}: ${missingCommand(`vue-tsc ${args.join(" ")}`)}`
+                    : `✗ ${themeName} has type errors (exit ${code})`,
+            ),
+        );
+    }
+    return { themeName, code };
+};
 
-const typecheckThemes = async (themeNames) => {
+const typecheckThemes = async (themeNames: string[]) => {
     // Materialize each theme's tsconfig.typecheck.json + inheritance map in-process
     // (idempotent, cached by contract hash) before spawning vue-tsc against it.
     for (const themeName of themeNames) {
@@ -257,7 +266,7 @@ const typecheckThemes = async (themeNames) => {
     }
 };
 
-const runDevServer = (themeName) => {
+const runDevServer = (themeName: string) => {
     console.log(chalk.cyan(`Starting development server for theme: ${themeName}`));
     try {
         const theme = themesConfig[themeName];
@@ -290,9 +299,13 @@ if (options.devServer) {
         console.error(chalk.red(`Theme "${theme}" does not exist.`));
         process.exit(1);
     }
-    if (options.typecheck) {
-        await typecheckThemes(themeNames);
-    } else {
-        await buildThemes(themeNames);
+    try {
+        if (options.typecheck) {
+            await typecheckThemes(themeNames);
+        } else {
+            await buildThemes(themeNames);
+        }
+    } catch (error) {
+        exitOnConfigError(error);
     }
 }

@@ -43,6 +43,9 @@
     "author": "Jeanmarcos Juarez",
     "license": "MIT",
     "type": "module",
+    "engines": {
+        "node": ">=22.18.0"
+    },
     "bin": {
         "mage-obsidian:build-themes": "./dist/cli/buildThemes.js",
         "mage-obsidian:island-ssr": "./dist/cli/islandSsr.js"
@@ -110,11 +113,12 @@
         }
     },
     "dependencies": {
-        "beasties": "^0.4.2",
+        "beasties": "^0.5.7",
         "chalk": "^5.4.1",
         "commander": "^13.1.0",
         "deepmerge": "^4.3.1",
         "dotenv": "^16.6.1",
+        "es-module-lexer": "^2.3.2",
         "readline-sync": "^1.4.10"
     },
     "devDependencies": {
@@ -128,12 +132,7 @@
         "prettier": "^3.8.4",
         "typescript": "^5.9.3",
         "typescript-eslint": "^8.61.1",
+        "vite": "^8.4.2",
         "vitest": "^4.1.11"
-    },
-    "overrides": {
-        "vite": "^8.1.5",
-        "nanoid": "^3.3.18",
-        "postcss": "^8.5.23",
-        "brace-expansion": "^5.0.12"
     }
 }

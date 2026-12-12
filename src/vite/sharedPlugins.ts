@@ -7,8 +7,12 @@ import inheritAssetsModuleResolver from "./inheritAssetsModuleResolver.ts";
 import defaultNodeResolve from "./defaultNodeResolver.ts";
 import unresolvedModuleGuard from "./unresolvedModuleGuard.ts";
 import islandComponentsPlugin from "./islandComponentsPlugin.ts";
+import interceptorsPlugin from "./interceptorsPlugin.ts";
 import preCompileMagentoFiles from "../core/preCompileMagentoFiles.ts";
 import configResolver from "../core/configResolver.ts";
+import { MAGENTO_ROOT, PRECOMPILED_FOLDER } from "../config/default.ts";
+import fs from "node:fs";
+import path from "node:path";
 
 /**
  * The framework's module-resolution plugin chain: `Vendor_Module::` component
@@ -20,8 +24,9 @@ import configResolver from "../core/configResolver.ts";
  * playground all resolve imports through the exact same chain instead of each
  * reimplementing it and drifting.
  */
-export function getResolverPlugins(options = {}) {
+export function getResolverPlugins(options: { themeName?: string } = {}) {
     return [
+        interceptorsPlugin(options),
         inheritModuleResolver(),
         inheritAssetsModuleResolver(),
         islandComponentsPlugin(options),
@@ -36,7 +41,7 @@ export function getResolverPlugins(options = {}) {
  * `Vendor_Module::` imports MUST call this first: without it the resolver map
  * is empty and those imports resolve to undefined with no error.
  */
-export function ensurePrecompiled(themeName) {
+export function ensurePrecompiled(themeName: string): Promise<void> {
     return preCompileMagentoFiles(themeName);
 }
 
@@ -49,12 +54,46 @@ export function ensurePrecompiled(themeName) {
  * unstyled with no components. Deriving the list from each module/theme `src`
  * makes the dev server serve sources wherever they physically live.
  */
-export function getFsAllowList(rootDir) {
-    const srcRoots = [
-        ...configResolver.getModulesConfigArray(),
-        ...configResolver.getThemesConfigArray(),
-    ]
+export function getFsAllowList(harnessDir: string, magentoRoot: string = MAGENTO_ROOT): string[] {
+    const themes = configResolver.getThemesConfigArray();
+    const srcRoots = [...configResolver.getModulesConfigArray(), ...themes]
         .map(([, definition]) => definition?.src)
         .filter(Boolean);
-    return [...new Set([rootDir, ...srcRoots])];
+    const generatedDirs = [
+        path.resolve(PRECOMPILED_FOLDER),
+        ...themes
+            .map(([, definition]) => definition?.src)
+            .filter(Boolean)
+            .map((src) => configResolver.getOutputDirFromTheme(src)),
+    ];
+    const nodeModules = path.join(harnessDir, "node_modules");
+    const nodeModulesDirs = fs.existsSync(nodeModules)
+        ? [nodeModules, fs.realpathSync(nodeModules)]
+        : [nodeModules];
+    const exposesMagentoRoot = (dir: string): boolean => {
+        const relative = path.relative(dir, magentoRoot);
+        return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+    };
+    return [...new Set([...srcRoots, harnessDir, ...nodeModulesDirs, ...generatedDirs])].filter(
+        (dir) => !exposesMagentoRoot(dir),
+    );
+}
+
+const escapeGlob = (value: string): string => value.replace(/[\\*?[\]{}()!+@|]/g, "\\$&");
+
+export function getFsDenyList(magentoRoot: string = MAGENTO_ROOT): string[] {
+    const root = escapeGlob(magentoRoot.split(path.sep).join("/"));
+    return [
+        `${root}/app/etc/**`,
+        `${root}/var/**`,
+        `${root}/pub/media/**`,
+        "auth.json",
+        ".env*",
+        "*.sql",
+        "*.gz",
+        "**/.git/**",
+        "*.{crt,pem,key,p12,pfx,cer,der}",
+        ".npmrc",
+        ".yarnrc.yml",
+    ];
 }
